@@ -33,10 +33,14 @@ struct WebStatus {
     uint16_t    span_x;     // калиброванный полуход (0 = нет калибровки)
     uint16_t    span_y;
     uint16_t    cruise_us;  // уставка круиза
-    bool        cal_pending;  // запрошена ручная калибровка
+    bool        cal_session; // сессия калибровки хода открыта (CAL_MANUAL)
+    uint16_t    man_min_x;  // текущие min/max трекинга в сессии
+    uint16_t    man_max_x;
+    uint16_t    man_min_y;
+    uint16_t    man_max_y;
 };
 
-enum class WebCmd : uint8_t { NONE, CALIBRATE, CLOSE };
+enum class WebCmd : uint8_t { NONE, START_CALIBRATE, STOP_CALIBRATE, CLOSE };
 
 // Поднять SoftAP и веб-сервер. Вызывать из setup() после hal_init().
 void web_init();
@@ -52,6 +56,10 @@ bool web_active();
 
 // Команды из браузера: loop() забирает их по одной за такт.
 bool web_take_cmd(WebCmd* out);
+
+// Флаг отказа последней попытки STOP (размах/запись NVS): страница показывает
+// причину. main.cpp ставит его при завершении сессии; true = был провал.
+void web_set_cal_error(bool err);
 
 #endif  // WEB_ENABLE
 #endif  // BOAT_WEB_H

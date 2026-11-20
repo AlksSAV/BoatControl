@@ -45,7 +45,8 @@ S = {
     "state": "READY",
     "web_active": True,
     "remain": 60,
-    "cal_until": 0.0,
+    "cal_error": False,
+    "cal": {"x_min": 4095, "x_max": 0, "y_min": 4095, "y_max": 0},
 }
 LOCK = threading.Lock()
 
@@ -61,13 +62,15 @@ def index_html() -> str:
 def status_json() -> str:
     with LOCK:
         st = S["state"]
-        if st == "CAL_MANUAL" and time.time() >= S["cal_until"]:
-            S["state"] = st = "READY"
-        if S["web_active"] and S["remain"] > 0 and st == "READY":
-            pass  # счётчик тикает в tick(), не в момент запроса
         t = time.time()
         wob = int(6 * (1 if int(t * 2) % 2 else -1))
-        return json.dumps({
+        # В сессии калибровки границы min/max «наполняются» от текущих значений.
+        if st == "CAL_MANUAL":
+            ax, ay = 2048 + wob, 2048 - wob
+            c = S["cal"]
+            c["x_min"] = min(c["x_min"], ax); c["x_max"] = max(c["x_max"], ax)
+            c["y_min"] = min(c["y_min"], ay); c["y_max"] = max(c["y_max"], ay)
+        doc = {
             "fw": "1.1-preview",
             "state": st,
             "esc": 1500, "stb": 1500,
@@ -75,20 +78,25 @@ def status_json() -> str:
             "xoff": wob, "yoff": -wob,
             "cx": 2048, "cy": 2048,
             "sx": 1700, "sy": 1700,
-            "crs": 1500, "cal_pending": st == "CAL_MANUAL",
+            "crs": 1500,
+            "cal_session": st == "CAL_MANUAL",
+            "cal_error": S["cal_error"],
             "prm": dict(S["prm"]),
             "bnd": {k: lo for k, (lo, _) in BND.items()}
                    | {f"{k}_x": hi for k, (_, hi) in BND.items()},
             "web": {"active": S["web_active"],
                     "remain_s": S["remain"] if S["web_active"] else 0},
-        })
+        }
+        if st == "CAL_MANUAL":
+            doc["cal"] = dict(S["cal"])
+        return json.dumps(doc)
 
 
 def tick():
     while True:
         time.sleep(1)
         with LOCK:
-            if S["web_active"] and S["remain"] > 0 and S["state"] != "CAL_MANUAL":
+            if S["web_active"] and S["remain"] > 0:
                 S["remain"] -= 1
                 if S["remain"] == 0:
                     S["web_active"] = False
@@ -153,11 +161,28 @@ class H(BaseHTTPRequestHandler):
             with LOCK:
                 S["prm"] = dict(DEF)
             self._send(200, "application/json", '{"ok":true}')
-        elif self.path == "/api/calibrate":
+        elif self.path == "/api/start_cal":
             with LOCK:
                 if S["state"] == "READY":
                     S["state"] = "CAL_MANUAL"
-                    S["cal_until"] = time.time() + 15
+                    S["cal_error"] = False
+                    S["cal"] = {"x_min": 4095, "x_max": 0,
+                                "y_min": 4095, "y_max": 0}
+            self._send(200, "application/json", '{"ok":true}')
+        elif self.path == "/api/stop_cal":
+            with LOCK:
+                if S["state"] == "CAL_MANUAL":
+                    c = S["cal"]
+                    span_x = (c["x_max"] - c["x_min"]) / 2
+                    span_y = (c["y_max"] - c["y_min"]) / 2
+                    # порог как CAL_MIN_SPAN_ADC = 1000
+                    if span_x >= 1000 and span_y >= 1000:
+                        # успех: запись в NVS, выход в READY
+                        S["cal_error"] = False
+                        S["state"] = "READY"
+                    else:
+                        # провал: сессия остаётся открытой, оператор докручивает
+                        S["cal_error"] = True
             self._send(200, "application/json", '{"ok":true}')
         elif self.path == "/api/close":
             with LOCK:

@@ -32,12 +32,9 @@ static uint32_t t_last_ms = 0;        // прошлый такт
 static uint16_t esc_pulse = RC_PULSE_NEUTRAL;
 static uint16_t servo_pulse = RC_PULSE_NEUTRAL;
 
-// Ручная калибровка min/max: запрошена удержанием кнопки при подаче питания,
-// окно трекинга и момент последнего подтверждающего писка (SPEC п.5.5).
-static bool     manual_cal_request = false;
-static uint8_t  boot_btn_ticks = 0;   // тактов подряд с нажатой кнопкой в BOOT
-static uint32_t t_manual_ms = 0;
-static uint32_t t_manual_beep_ms = 0;
+// Ручная калибровка min/max: только из веба (SPEC п.5.5). Состояние CAL_MANUAL
+// открывается командой START и держится, пока не придёт STOP — окна по времени нет.
+static uint32_t t_manual_beep_ms = 0;   // периодический писк «идёт запись»
 
 // Круиз (SPEC п.6)
 static uint16_t cruise_pulse = RC_PULSE_NEUTRAL;  // уставка круиза
@@ -164,7 +161,6 @@ static void enter(State s) {
     if (s == State::CAL_MANUAL) {
         stick_x.man_reset();
         stick_y.man_reset();
-        t_manual_ms = millis();
         t_manual_beep_ms = millis();
     }
     if (s == State::FAULT) {
@@ -282,12 +278,30 @@ void loop() {
     {
         WebCmd cmd;
         while (web_take_cmd(&cmd)) {
-            if (cmd == WebCmd::CALIBRATE) {
-                // Запуск ручной калибровки из веба: если в READY — переходим в CAL_MANUAL.
+            if (cmd == WebCmd::START_CALIBRATE) {
+                // Начало ручной калибровки хода из веба: только из READY.
                 if (g_state == State::READY) {
-                    manual_cal_request = true;
                     trigger_buzzer(BUZZ_ON_MS);
                     enter(State::CAL_MANUAL);
+                }
+            } else if (cmd == WebCmd::STOP_CALIBRATE) {
+                // Завершение из веба: проверка размаха, запись в NVS (SPEC п.5.5).
+                // Провал НЕ выкидывает из сессии: трекинг min/max продолжает
+                // накапливаться, оператор доводит ход и жмёт STOP повторно.
+                if (g_state == State::CAL_MANUAL) {
+                    bool ok = stick_x.man_finish() && stick_y.man_finish();
+                    if (ok) {
+                        CalData cal = { stick_x.span(), stick_y.span() };
+                        ok = cal_store(cal);
+                    }
+                    if (ok) {
+                        trigger_buzzer(BUZZ_ON_MS);   // успех
+                        web_set_cal_error(false);
+                        enter(State::READY);
+                    } else {
+                        trigger_buzzer(BUZZ_OFF_MS);  // провал: повторить
+                        web_set_cal_error(true);
+                    }
                 }
             } else if (cmd == WebCmd::CLOSE) {
                 web_close();  // явное закрытие сервиса кнопкой в браузере
@@ -300,56 +314,28 @@ void loop() {
 
     switch (g_state) {
         case State::BOOT: {
-            // Кнопка, удерживаемая с подачи питания, запрашивает ручную
-            // калибровку min/max (SPEC п.5.5). Считаем такты подряд: кнопка
-            // уже дребезжит, Button в BOOT ещё не даёт событий.
-            if (hal_button_pressed()) {
-                if (boot_btn_ticks < UINT8_MAX) boot_btn_ticks++;
-            } else {
-                boot_btn_ticks = 0;
-            }
-            if (boot_btn_ticks >= CAL_MANUAL_HOLD_MS / LOOP_PERIOD_MS) {
-                manual_cal_request = true;
-            }
-
+            // Арминг: пауза ARMING_DELAY_MS, затем авто-тарировка нуля (SPEC п.5).
+            // Ручная калибровка хода входом по кнопке не запускается — только
+            // из сервисного веба (START/STOP, SPEC п.5.5).
             if (now - t_boot_ms >= ARMING_DELAY_MS) {
-                // Иначе — авто-тарировка нуля как всегда (SPEC п.5: ноль
-                // тарируется каждый старт, он дрейфует).
-                if (manual_cal_request) {
-                    trigger_buzzer(BUZZ_ON_MS);
-                    enter(State::CAL_MANUAL);
-                } else {
-                    enter(State::CALIBRATE);
-                }
+                enter(State::CALIBRATE);
             }
             break;
         }
 
         case State::CAL_MANUAL: {
-            // Выходы держим в нейтрали (enter() уже force'нул), мотор не крутится.
+            // Веб-сессия калибровки хода: выходы в нейтрали (enter() force'нул),
+            // каждый такт трекаем min/max обеих осей. Завершает сессию команда
+            // STOP из веба — окна по времени нет (SPEC п.5.5).
+            // man_add() сам зовёт update(). Крайние значения АЦП (~0/~4095)
+            // здесь нормальны, broken()/noisy() в этом состоянии не смотрим.
             stick_x.man_add();
             stick_y.man_add();
 
-            // Подтверждающий писк раз в CAL_MANUAL_BEEP_MS: «окно открыто» (SPEC п.5.5).
+            // Подтверждающий писк раз в CAL_MANUAL_BEEP_MS: «идёт запись».
             if (now - t_manual_beep_ms >= CAL_MANUAL_BEEP_MS) {
                 t_manual_beep_ms = now;
                 trigger_buzzer(80);
-            }
-
-            if (now - t_manual_ms >= CAL_MANUAL_WINDOW_MS) {
-                bool ok = stick_x.man_finish() && stick_y.man_finish();
-                if (ok) {
-                    CalData cal = { stick_x.span(), stick_y.span() };
-                    ok = cal_store(cal);
-                }
-                if (ok) {
-                    trigger_buzzer(BUZZ_ON_MS);  // успех
-                    enter(State::READY);
-                } else {
-                    g_fault_cal = true;          // провал размаха/записи
-                    trigger_buzzer(BUZZ_OFF_MS);
-                    enter(State::FAULT);
-                }
             }
             break;
         }
@@ -460,16 +446,21 @@ void loop() {
 
     // Снимок телеметрии для веб-интерфейса (SPEC п.11).
 #if WEB_ENABLE
-    g_web_snapshot = {
-        state_name(g_state), (uint8_t)g_state,
-        esc_pulse, servo_pulse,
-        stick_x.last(), stick_y.last(),
-        (int32_t)stick_x.offset(), (int32_t)stick_y.offset(),
-        stick_x.center(), stick_y.center(),
-        stick_x.span(), stick_y.span(),
-        cruise_pulse,
-        manual_cal_request
-    };
+    {
+        bool cal = (g_state == State::CAL_MANUAL);
+        g_web_snapshot = {
+            state_name(g_state), (uint8_t)g_state,
+            esc_pulse, servo_pulse,
+            stick_x.last(), stick_y.last(),
+            (int32_t)stick_x.offset(), (int32_t)stick_y.offset(),
+            stick_x.center(), stick_y.center(),
+            stick_x.span(), stick_y.span(),
+            cruise_pulse,
+            cal,
+            cal ? stick_x.man_min() : 0, cal ? stick_x.man_max() : 0,
+            cal ? stick_y.man_min() : 0, cal ? stick_y.man_max() : 0
+        };
+    }
     web_update(g_web_snapshot, now);
 #endif
 

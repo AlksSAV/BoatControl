@@ -35,10 +35,14 @@ class Stick {
     uint8_t cal_n_done() const { return _cal_n; }
 
     // Ручная калибровка min/max (SPEC п.5.5): reset -> add() каждый такт -> finish().
+    // Окно не ограничено по времени — завершает STOP из веба. Геттеры min/max
+    // дают живые границы для страницы (оператор видит, когда покрыт весь ход).
     void man_reset();
     void man_add();
     bool man_finish();  // true = размах достаточен
     bool calibrated() const { return _calibrated; }
+    uint16_t man_min() const { return _man_seen ? _man_min : 0; }
+    uint16_t man_max() const { return _man_seen ? _man_max : 0; }
 
     uint16_t center() const { return _center; }
     uint16_t span() const { return _span; }

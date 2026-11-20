@@ -27,6 +27,12 @@ static uint8_t      g_q_tail = 0;
 // обработчик /api/status читает эту копию.
 static WebStatus    g_snapshot;
 
+// Отказ последней попытки STOP (недостаточный размах или сбой NVS).
+// Ставит main.cpp при завершении сессии, страница читает из /api/status.
+static bool         g_cal_error = false;
+
+void web_set_cal_error(bool err) { g_cal_error = err; }
+
 static void queue_cmd(WebCmd c) {
     uint8_t next = (uint8_t)((g_q_head + 1) % WEB_CMD_QUEUE_LEN);
     if (next == g_q_tail) return;  // очередь полна — команда теряется (виден отказ в логе)
@@ -124,7 +130,16 @@ static void handle_status(const WebStatus& st) {
     o["sx"] = st.span_x;
     o["sy"] = st.span_y;
     o["crs"] = st.cruise_us;
-    o["cal_pending"] = st.cal_pending;
+    o["cal_session"] = st.cal_session;
+    o["cal_error"] = g_cal_error;
+    if (st.cal_session) {
+        // Живые границы трекинга: оператор видит, когда покрыт весь ход.
+        JsonObject c = o["cal"].to<JsonObject>();
+        c["x_min"] = st.man_min_x;
+        c["x_max"] = st.man_max_x;
+        c["y_min"] = st.man_min_y;
+        c["y_max"] = st.man_max_y;
+    }
 
     JsonObject p = o["prm"].to<JsonObject>();
     p["thr_span"] = g_params.thr_span_adc;
@@ -198,25 +213,56 @@ input[type=number]{width:100%;background:#0e1218;color:var(--tx);border:1px soli
 border-radius:5px;padding:5px 7px;font:inherit}
 button{background:var(--ac);color:#fff;border:0;border-radius:6px;padding:9px 14px;
 font:inherit;font-weight:600;cursor:pointer;margin:3px 4px 3px 0}
-button.sec{background:#37414f}
+button.sec-btn{background:#37414f}
 button:disabled{opacity:.45;cursor:default}
 #msg{min-height:20px;margin-top:6px;font-weight:600}
 .msg-ok{color:var(--ok)}.msg-err{color:var(--err)}.msg-warn{color:var(--warn)}
 #timer{color:var(--warn);font-weight:700}
-.sec-h{font-size:13px;color:var(--mut);margin:14px 0 6px;text-transform:uppercase;letter-spacing:.4px}
+/* Разделы: «Текущие данные» всегда раскрыт; остальные сворачиваются кликом
+по заголовку (div+JS, без details — единое поведение во всех браузерах) */
+.sec{background:var(--card);border-radius:8px;margin-top:14px}
+.sec>h2{font-size:13px;color:var(--mut);text-transform:uppercase;letter-spacing:.4px;
+margin:0;padding:11px 12px;font-weight:600;cursor:pointer;display:flex;
+align-items:center;gap:8px;user-select:none}
+.sec>h2:hover{color:var(--tx)}
+.sec>h2::before{content:"▸";font-size:12px;transition:transform .15s}
+.sec.open>h2::before{transform:rotate(90deg)}
+.sec>.dbody{display:none;padding:0 12px 12px}
+.sec.open>.dbody{display:block}
 </style></head><body>
 <h1>BoatControl <span id="fw"></span> &nbsp;<span id="timer"></span></h1>
-<div class="grid" id="tele"></div>
-<div class="sec-h">Параметры (сохранение — в flash, действует сразу)</div>
-<div class="card"><table id="prm"></table>
+
+<div class="sec open" id="sec-live">
+<h2>Текущие данные</h2>
+<div class="dbody"><div class="grid" id="tele"></div></div>
+</div>
+<div class="sec" id="sec-params">
+<h2>Параметры (сохранение — в flash, действует сразу)</h2>
+<div class="dbody"><table id="prm"></table>
 <div><button id="save">Сохранить</button>
-<button id="erase" class="sec">Сброс к config.h</button></div></div>
-<div class="sec-h">Сервис</div>
-<div class="card"><div>
-<button id="cal">Калибровка хода (15&nbsp;с)</button>
-<button id="close" class="sec">Закрыть веб</button></div>
-<div>Калибровка доступна в READY: удерживать не нужно, стик переводить вручную.
-Веб закрывается при начале движения или по таймауту окна.</div></div>
+<button id="erase" class="sec-btn">Сброс к config.h</button></div></div>
+</div>
+
+<div class="sec" id="sec-cal">
+<h2>Калибровка хода стика</h2>
+<div class="dbody">
+<div class="grid" id="calgrid"></div>
+<div><button id="cal_start">START калибровку</button>
+<button id="cal_stop" class="sec-btn">STOP и сохранить</button></div>
+<div id="calhint">Нажмите START, затем медленно и полностью переведите стик:
+от себя, на себя, влево, вправо, по диагоналям. Когда обе оси покроют весь ход —
+STOP. Сессия длится, пока открыт веб; можно докрутить и повторить STOP.</div>
+</div>
+</div>
+
+<div class="sec" id="sec-svc">
+<h2>Сервис</h2>
+<div class="dbody">
+<div><button id="close" class="sec-btn">Закрыть веб</button></div>
+<div>Веб закрывается при начале движения или по таймауту окна.</div>
+</div>
+</div>
+
 <div id="msg"></div>
 <script>
 const F=[["thr_span","Газ: полный ход, АЦП",1],
@@ -250,6 +296,9 @@ tele.innerHTML=T.map(([l,k])=>card(k,l,'—')).join('');
 function setMsg(t,c){msg.textContent=t;msg.className=c||''}
 function stColor(s){return s==='READY'?'var(--ok)':s==='FAULT'?'var(--err)':
 (s==='DRIVE'||s==='CRUISE')?'var(--warn)':'var(--tx)'}
+const CT=[["min X","x_min"],["max X","x_max"],["min Y","y_min"],["max Y","y_max"]];
+const calgrid=document.getElementById('calgrid'),calhint=document.getElementById('calhint');
+calgrid.innerHTML=CT.map(([l,k])=>card('c_'+k,l,'—')).join('');
 async function poll(){try{
 const r=await fetch('/api/status');if(!r.ok)throw 0;const d=await r.json();
 document.getElementById('fw').textContent=d.fw;
@@ -258,11 +307,25 @@ e.textContent=(k==='state')?d[k]:d[k]+(k==='esc'||k==='stb'||k==='crs'?' мкс'
 if(k==='state')e.style.color=stColor(d[k])});
 for(const[k]of F){const i=inputs[k];if(document.activeElement!==i)i.value=d.prm[k];
 if(d.bnd[k]!==undefined)i.min=d.bnd[k];if(d.bnd[k+'_x']!==undefined)i.max=d.bnd[k+'_x'];}
-timer.textContent=d.web.active&&!d.web.remain_s?'окно закрыто, перезапустите':'окно: '+d.web.remain_s+' с';
-if(!d.web.active){timer.className='msg-err';
+if(!d.web.active){timer.textContent='окно закрыто — перезапустите плату';timer.className='msg-err';
 document.querySelectorAll('button').forEach(b=>b.disabled=true);}
+else{timer.className='';timer.textContent='окно: '+d.web.remain_s+' с';}
+// --- Калибровка: виджет min/max и состояние кнопок ---
+const cs=d.cal_session, bs=document.getElementById('cal_start'), bt=document.getElementById('cal_stop');
+if(cs){CT.forEach(([l,k])=>{const e=document.getElementById('t_c_'+k);
+e.textContent=d.cal&&d.cal[k]!==undefined?d.cal[k]:'—';});
+bs.disabled=true;bt.disabled=!d.web.active;
+calhint.textContent=d.cal_error?'Размах недостаточен или NVS не подтвердил запись — доведите стик до всех упоров и повторите STOP.':'Запись идёт: переведите стик во все крайние положения.';
+if(d.cal_error)setMsg('калибровка не завершена — см. границы min X/Y','msg-err');
+}else{bs.disabled=!d.web.active;bt.disabled=true;
+CT.forEach(([l,k])=>{document.getElementById('t_c_'+k).textContent='—';});
+calhint.textContent='Нажмите START (состояние READY), затем медленно и полностью переведите стик: от себя, на себя, влево, вправо, по диагоналям. STOP — сохранить.';
+if(d.cal_error)setMsg('калибровка не завершена — см. границы min X/Y','msg-err');}
 }catch(e){timer.textContent='нет связи — веб закрыт?';timer.className='msg-err'}}
 setInterval(poll,500);poll();
+// Переключатели разделов: клик по заголовку h2 сворачивает/раскрывает .dbody.
+// «Текущие данные» (#sec-live) всегда раскрыт — без переключателя.
+document.querySelectorAll('.sec:not(#sec-live)>h2').forEach(h=>{h.onclick=()=>h.parentElement.classList.toggle('open')});
 async function post(url,body){try{const r=await fetch(url,{method:'POST',
 headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):''});
 const d=await r.json();return{ok:r.ok&&d.ok,err:d.err||r.status}}
@@ -275,11 +338,14 @@ document.getElementById('erase').onclick=async()=>{
 if(!confirm('Сбросить все параметры к константам config.h?'))return;
 const r=await post('/api/erase');
 setMsg(r.ok?'сброшено, значения по умолчанию':('ошибка: '+r.err),(r.ok?'msg-ok':'msg-err'));poll()};
-document.getElementById('cal').onclick=async()=>{
-if(!confirm('Начать калибровку хода? Выходы в нейтрали, 15 с переводить стик во все упоры.'))return;
-const r=await post('/api/calibrate');
-setMsg(r.ok?'калибровка запущена (если состояние READY)':('отказ: '+r.err),
-(r.ok?'msg-warn':'msg-err'))};
+document.getElementById('cal_start').onclick=async()=>{
+if(!confirm('Начать калибровку хода? Выходы в нейтрали. Переведите стик во все упоры, затем STOP.'))return;
+const r=await post('/api/start_cal');
+setMsg(r.ok?'сессия калибровки открыта':('отказ: '+(r.err||'')),(r.ok?'msg-warn':'msg-err'));poll()};
+document.getElementById('cal_stop').onclick=async()=>{
+const r=await post('/api/stop_cal');
+setMsg(r.ok?'STOP отправлен — проверяю размах':('отказ: '+(r.err||'')),(r.ok?'msg-warn':'msg-err'));
+setTimeout(poll,300)};
 document.getElementById('close').onclick=async()=>{
 if(!confirm('Закрыть веб до следующей перезапитки?'))return;
 await post('/api/close');setMsg('веб закрыт','msg-warn')};
@@ -317,8 +383,13 @@ void web_init() {
             g_srv->send(500, F("application/json"), F("{\"ok\":false,\"err\":\"nvs\"}"));
         }
     });
-    g_srv->on("/api/calibrate", HTTP_POST, []() {
-        queue_cmd(WebCmd::CALIBRATE);
+    g_srv->on("/api/start_cal", HTTP_POST, []() {
+        queue_cmd(WebCmd::START_CALIBRATE);
+        g_cal_error = false;
+        g_srv->send(200, F("application/json"), F("{\"ok\":true}"));
+    });
+    g_srv->on("/api/stop_cal", HTTP_POST, []() {
+        queue_cmd(WebCmd::STOP_CALIBRATE);
         g_srv->send(200, F("application/json"), F("{\"ok\":true}"));
     });
     g_srv->on("/api/close", HTTP_POST, []() {
