@@ -1,7 +1,8 @@
 # BoatControl
 
 Катер: джойстик JH-D400X-R4 → XIAO ESP32-C6 → ESC (мотор) + серва (руль), кнопка круиза + зуммер.
-Версия прошивки 0.2. Сервисный веб-интерфейс (SoftAP) для настройки порогов и диагностики.
+Версия прошивки 1.0. Сервисный веб-интерфейс (SoftAP) для настройки порогов и диагностики.
+Теги: v1.0, v1.5. HEAD — веб-интерфейс и рефакторинг калибровки (после v1.5).
 
 ## Схема
 
@@ -13,7 +14,8 @@
    Кнопка круиза ──D3/GPIO21─┤  LEDC      │
                              │            └──D8/GPIO19──→ зуммер (+ на пин, − на GND,
    LED готов  ←───D6/GPIO16──┤                              HIGH = писк)
-   LED круиз  ←───D7/GPIO17──┘
+   LED круиз  ←───D7/GPIO17──┤
+   LED борт.  ←───D15/GPIO15─┘  (active-low, встроенный в плату)
 
    Джойстик JH-D400X-R4: 10 кОм, питание 3V3, ось Z и кнопка стика не используются.
    BEC/UBEC 5–6V ──→ серва и 5V платы; GND силовой и логики общий.
@@ -55,11 +57,15 @@ python tools/web_preview.py [порт]   # порт 8090 по умолчанию
 
 ### С платформы (PIO)
 ```bash
-git checkout v1.0
+git checkout v1.5   # или main — HEAD новее v1.5
 pio run -t upload
 ```
 
 ### `esptool` v5.6.0 standalone (без Python)
+
+> **Примечание:** готовые бинарники есть только для релиза **v1.0**.
+> Для **v1.5** и HEAD нужно собирать из исходников (`pio run`).
+
 1. Скачать [`esptool-v5.6.0-windows-amd64.zip`](https://github.com/espressif/esptool/releases/download/v5.6.0/esptool-v5.6.0-windows-amd64.zip), распаковать.
 2. Скачать [`boatcontrol-v1.0-factory.bin`](https://github.com/AlksSAV/BoatControl/releases/download/v1.0/boatcontrol-v1.0-factory.bin) из релиза.
 3. Положить оба файла в одну папку, открыть `cmd`:
